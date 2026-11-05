@@ -107,6 +107,52 @@ class TemplateControllerTests(GlobalViewsTests, BaseControllerTests):
         self.next()
         assert not view.select_visual._hidden
 
+    def test_y0_isolation_distance_live(self):
+        """After a merge (and its undo), the cluster view rows of the clusters whose
+        neighbors changed get their new isolation distance and L-ratio. (Named to
+        run late: the merge uses up a cluster id, which tests like
+        test_template_feature_view_split do not expect.)"""
+        if self.model.features is None:  # the misc dataset has no pc_features.npy
+            assert 'l_ratio' not in self.supervisor.columns
+            return
+        assert self.cluster_view.columns[3] == 'isolation_distance'
+        controller = self.controller
+        # The test clusters have fewer spikes than features, so their values are
+        # NaN: show the neighbors they are computed with instead.
+        get_metrics = controller._get_isolation_metrics
+        controller._get_isolation_metrics = lambda c, neighbors: (
+            float(len(neighbors)),
+            float(sum(neighbors)),
+        )
+        try:
+            ids = sorted(
+                (int(c) for c in self.cluster_ids),
+                key=lambda c: -len(self.supervisor.clustering.spikes_per_cluster[c]),
+            )
+            neighbors = {c: controller._get_isolation_neighbors(c) for c in ids}
+            merged = ids[:2]
+            self.supervisor.actions.merge(merged)
+            self.supervisor.block()
+            changed = [
+                c
+                for c in ids
+                if c not in merged and controller._get_isolation_neighbors(c) != neighbors[c]
+            ]
+            assert changed
+
+            def _check(c, neighbors):
+                rows = {row['id']: row for row in self.cluster_view._model._rows}
+                assert rows[c]['isolation_distance'] == len(neighbors)
+                assert rows[c]['l_ratio'] == sum(neighbors)
+
+            for c in changed:
+                _check(c, controller._get_isolation_neighbors(c))
+            self.undo()
+            for c in changed:
+                _check(c, neighbors[c])
+        finally:
+            controller._get_isolation_metrics = get_metrics
+
     def test_spike_attribute_views(self):
         """Open all available spike attribute views."""
         view_names = [

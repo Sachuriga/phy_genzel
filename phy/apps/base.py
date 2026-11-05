@@ -60,6 +60,7 @@ from .cell_type import (
     waveform_trough_to_peak,
 )
 from .isi_metrics import isi_violations, isi_violations_fraction
+from .isolation import MAX_SPIKES_PER_CLUSTER, mahalanobis_metrics, sample_spikes
 
 logger = logging.getLogger(__name__)
 
@@ -769,6 +770,157 @@ class TraceMixin:
         self.view_creator['TraceImageView'] = self.create_trace_image_view
 
 
+class IsolationMixin:
+    """Live isolation distance and L-ratio of every cluster, from the PC
+    features (pc_features.npy), as HM_Tracker step r computes them with
+    SpikeInterface's 'mahalanobis' metric (see isolation.py).
+
+    The cluster's channels are those of its main template's PC features (the
+    unit's sparsity in a SpikeInterface export). Its neighbors are the other
+    clusters whose peak channel (the channel of their main template's most
+    negative value) is on these channels. Up to `n_spikes_isolation` spikes of
+    the cluster and of each neighbor are used, with their PC features on the
+    cluster's channels.
+
+    The isolation_distance and l_ratio columns replace the .tsv ones. A merged
+    or split cluster gets its own values, and the rows of the clusters whose
+    neighbors changed are updated. The values are cached in .phy/memcache when
+    the GUI is closed.
+
+    """
+
+    # SpikeInterface's random_spikes default, which step r uses.
+    n_spikes_isolation = MAX_SPIKES_PER_CLUSTER
+
+    _memcached = (
+        '_get_isolation_channels',
+        '_get_isolation_peak_channel',
+        '_get_isolation_metrics',
+    )
+
+    def _set_cluster_metrics(self):
+        super()._set_cluster_metrics()
+        # The neighbors each cluster's shown values were computed with.
+        self._isolation_neighbors_shown = {}
+        # (cluster ids, {channel: clusters whose peak channel it is}).
+        self._isolation_clusters_by_channel = None
+        if getattr(self.model, 'features', None) is None:
+            return
+        # Looked up when called: _cache_methods() replaces the methods by their
+        # memcached versions after the metrics are set.
+        self.cluster_metrics['isolation_distance'] = lambda c: self.get_isolation_distance(c)
+        self.cluster_metrics['l_ratio'] = lambda c: self.get_l_ratio(c)
+
+    def _set_supervisor(self):
+        super()._set_supervisor()
+        if 'isolation_distance' in self.cluster_metrics:
+            connect(self._on_isolation_cluster, event='cluster', sender=self.supervisor)
+
+    def _get_isolation_channels(self, cluster_id):
+        """The cluster's channels: those of its main template's PC features, or its
+        best channels."""
+        cols = getattr(getattr(self.model, 'sparse_features', None), 'cols', None)
+        if cols is not None and hasattr(self, 'get_template_for_cluster'):
+            channel_ids = np.asarray(cols[self.get_template_for_cluster(cluster_id)])
+            channel_ids = channel_ids[channel_ids >= 0]
+        else:
+            channel_ids = self.get_best_channels(cluster_id)
+        return tuple(int(c) for c in channel_ids)
+
+    def _get_isolation_peak_channel(self, cluster_id):
+        """The channel of the most negative value of the cluster's main template
+        (SpikeInterface's extremum channel), or its best channel."""
+        if hasattr(self, 'get_template_for_cluster'):
+            template = self.model.get_template(self.get_template_for_cluster(cluster_id))
+            if template:
+                ind = np.argmin(np.asarray(template.template).min(axis=0))
+                return int(template.channel_ids[ind])
+        return int(self.get_best_channel(cluster_id))
+
+    def _get_isolation_clusters_by_channel(self):
+        """{channel: the current clusters whose peak channel it is}."""
+        cluster_ids = self.supervisor.clustering.cluster_ids
+        cached = self._isolation_clusters_by_channel
+        if cached is None or not np.array_equal(cached[0], cluster_ids):
+            by_channel = {}
+            for c in cluster_ids:
+                by_channel.setdefault(self._get_isolation_peak_channel(int(c)), []).append(int(c))
+            cached = self._isolation_clusters_by_channel = (np.array(cluster_ids), by_channel)
+        return cached[1]
+
+    def _get_isolation_neighbors(self, cluster_id):
+        """The other clusters whose peak channel is on the cluster's channels."""
+        by_channel = self._get_isolation_clusters_by_channel()
+        neighbors = set()
+        for channel_id in self._get_isolation_channels(cluster_id):
+            neighbors.update(by_channel.get(channel_id, ()))
+        neighbors.discard(int(cluster_id))
+        return tuple(sorted(neighbors))
+
+    def _get_isolation_spike_ids(self, cluster_id):
+        """Up to n_spikes_isolation spikes of the cluster, always the same ones."""
+        spike_ids = self.supervisor.clustering.spikes_per_cluster[cluster_id]
+        return sample_spikes(spike_ids, self.n_spikes_isolation, seed=int(cluster_id))
+
+    def _get_isolation_metrics(self, cluster_id, neighbors):
+        """(isolation distance, L-ratio) of a cluster against these neighbors.
+        Cluster ids are never reused, so the arguments determine the spikes."""
+        own = self._get_isolation_spike_ids(cluster_id)
+        other = [self._get_isolation_spike_ids(c) for c in neighbors]
+        other = np.concatenate(other) if other else np.zeros(0, dtype=np.int64)
+        if len(own) < 2 or len(other) < 2:
+            return np.nan, np.nan
+        features = self.model.get_features(
+            np.r_[own, other], list(self._get_isolation_channels(cluster_id))
+        )
+        if features is None:
+            return np.nan, np.nan
+        features = np.asarray(features).reshape(len(own) + len(other), -1)
+        # Spikes without features (pc_feature_spike_ids.npy) are NaN.
+        finite = np.isfinite(features).all(axis=1)
+        own_f, other_f = features[: len(own)], features[len(own) :]
+        return mahalanobis_metrics(own_f[finite[: len(own)]], other_f[finite[len(own) :]])
+
+    def _get_isolation(self, cluster_id):
+        neighbors = self._get_isolation_neighbors(cluster_id)
+        self._isolation_neighbors_shown[int(cluster_id)] = neighbors
+        return self._get_isolation_metrics(int(cluster_id), neighbors)
+
+    def get_isolation_distance(self, cluster_id):
+        """Isolation distance of the cluster, as step r's isolation_distance."""
+        return self._get_isolation(cluster_id)[0]
+
+    def get_l_ratio(self, cluster_id):
+        """L-ratio of the cluster, as step r's l_ratio."""
+        return self._get_isolation(cluster_id)[1]
+
+    def _on_isolation_cluster(self, sender, up):
+        """After a merge or split (or its undo), update the rows of the clusters
+        whose neighbors changed."""
+        if not (up.added or up.deleted):
+            return
+        for c in up.deleted:
+            self._isolation_neighbors_shown.pop(int(c), None)
+        added = {int(c) for c in up.added}
+        rows = []
+        for c in self.supervisor.clustering.cluster_ids:
+            c = int(c)
+            shown = self._isolation_neighbors_shown.get(c)
+            if c in added or shown is None or shown == self._get_isolation_neighbors(c):
+                continue
+            isolation_distance, l_ratio = self._get_isolation(c)
+            rows.append({'id': c, 'isolation_distance': isolation_distance, 'l_ratio': l_ratio})
+        if not rows:
+            return
+        logger.debug('Update the isolation distance of clusters %s.', [r['id'] for r in rows])
+        for view in (
+            getattr(self.supervisor, 'cluster_view', None),
+            getattr(self.supervisor, 'similarity_view', None),
+        ):
+            if view is not None:
+                view.change(rows)
+
+
 class CellTypeMixin:
     """Putative cell type of every cluster, with CellExplorer's standard
     classification (see cell_type.py).
@@ -993,7 +1145,8 @@ class BaseController:
     default_show_mapped_channels = True
 
     # Cluster view columns shown right after 'id', in this order. isolation_distance
-    # comes from step r's cluster_isolation_distance.tsv and is not live.
+    # is live with the PC features (IsolationMixin); without them, it is step r's
+    # cluster_isolation_distance.tsv column, when that file exists.
     FIRST_COLUMNS = ('isi_violations_ratio', 'isi_violations_fraction', 'isolation_distance')
 
     # Number of spikes to show in the views.
@@ -1263,8 +1416,8 @@ class BaseController:
             supervisor.cluster_meta.from_dict(d)
 
         # Pin FIRST_COLUMNS right after 'id' (those that exist: isolation_distance
-        # is only there with step r's cluster_isolation_distance.tsv). The other
-        # columns keep their order.
+        # needs the PC features or step r's cluster_isolation_distance.tsv). The
+        # other columns keep their order.
         first = [name for name in self.FIRST_COLUMNS if name in supervisor.columns]
         supervisor.columns = ['id'] + first + [
             name for name in supervisor.columns if name != 'id' and name not in first]

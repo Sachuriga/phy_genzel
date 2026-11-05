@@ -36,12 +36,12 @@ Its `feature/bundled-plugin` branch adds the following to the Template GUI:
   few violations is not pushed far over a threshold the way it is by the
   ratio. Step r does not write it. The first columns after `id` are
   `isi_violations_ratio`, `isi_violations_fraction` and `isolation_distance`
-  (the last one only when `cluster_isolation_distance.tsv` exists).
+  (see below).
   A merged or split cluster shows its own value right away;
   `cluster_<metric>.tsv` columns with these names are ignored. The ISI view
   prints the ratio and the violation count. Other step-r columns (`snr`,
-  `isolation_distance`, template metrics, `auto_group`, `redundant_with`) need
-  the raw recording, so they still update only when step r is re-run.
+  template metrics, `auto_group`, `redundant_with`) need the raw recording,
+  so they still update only when step r is re-run.
 * **Putative cell types (CellExplorer).** Three live columns follow
   CellExplorer's [standard classification](https://cellexplorer.org/pipeline/cell-type-classification/):
   `trough_to_peak` (ms), `acg_tau_rise` (ms) and `cell_type`. A cluster is a
@@ -68,6 +68,28 @@ Its `feature/bundled-plugin` branch adds the following to the Template GUI:
   to see CellExplorer's classification plane, with the 6 ms boundary.
   Selected clusters are ringed in their selection colour. Every view with
   colour schemes also gets a `cell_type` scheme.
+* **Live isolation distance and L-ratio.** With the PC features
+  (`pc_features.npy`, which step r exports), `isolation_distance` and
+  `l_ratio` are computed in phy as step r does with SpikeInterface's
+  `mahalanobis` metric, and replace the `.tsv` columns. A cluster's channels
+  are those of its main template's PC features (its sparsity). Its neighbours
+  are the clusters whose peak channel (the most negative channel of their
+  template) is on these channels. Up to 500 spikes of the cluster and of each
+  neighbour are compared on these channels. The isolation distance is the
+  squared Mahalanobis distance, with the cluster's covariance, of the n-th
+  closest neighbour spike (n = the number of the cluster's spikes used).
+  A merged or split cluster gets its own values. The rows of the clusters
+  whose neighbours changed are updated too, and an undo restores them. Given
+  the same spikes, the values match SpikeInterface's. The 500 spikes are
+  drawn at random, but always the same ones for a cluster. Step r draws a
+  new random set on every run, so its values change from run to run: by 5%
+  (median) and up to 25% on a simulated recording. The values are cached in
+  `.phy/memcache`. A cluster with no more
+  spikes than features (3 PCs × its channels), or with fewer than 2
+  neighbour spikes, is NaN. A merged cluster's channels are those of its
+  largest template, whereas step r recomputes them from the merged unit.
+  Without `pc_features.npy`, the `cluster_isolation_distance.tsv` column is
+  shown as before, and is not live.
 
 ### Installing this fork
 

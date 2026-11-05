@@ -22,6 +22,7 @@ from ..base import (
     BaseController,
     CellTypeMixin,
     FeatureMixin,
+    IsolationMixin,
     TemplateMixin,
     TraceMixin,
     WaveformMixin,
@@ -45,7 +46,13 @@ class TemplateFeatureView(ScatterView):
 
 
 class TemplateController(
-    CellTypeMixin, WaveformMixin, FeatureMixin, TemplateMixin, TraceMixin, BaseController
+    IsolationMixin,
+    CellTypeMixin,
+    WaveformMixin,
+    FeatureMixin,
+    TemplateMixin,
+    TraceMixin,
+    BaseController,
 ):
     """Controller for the Template GUI.
 
