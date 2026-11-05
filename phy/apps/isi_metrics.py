@@ -19,6 +19,10 @@ Per cluster:
    This is NOT the fraction of ISIs in the first bin of the ISI view. It
    scales with 1 / firing_rate**2, so a sparse unit gets a high ratio from a
    few violations and a fast unit a low ratio from many.
+4. ``isi_violations_fraction``: the fraction of the cluster's ISIs that are
+   violations, ``count / (n_spikes - 1)``. It does not depend on the firing
+   rate, so 4 violations in a 0.4 Hz CA1 pyramidal cell with ~1700 spikes give
+   0.0024 (ratio 2 over a 70 min recording). Not written by step r.
 """
 
 import numpy as np
@@ -58,3 +62,11 @@ def isi_violations(spike_samples, sample_rate, duration, isi_threshold_ms=ISI_TH
     violation_rate = count / (2 * n_spikes * isi_threshold_s)
     total_rate = n_spikes / duration
     return violation_rate / total_rate, count, n_spikes
+
+
+def isi_violations_fraction(count, n_spikes):
+    """Fraction of ISIs that are violations, count / (n_spikes - 1), with the
+    count and n_spikes of `isi_violations()`. NaN below 2 spikes (no ISI)."""
+    if n_spikes < 2:
+        return np.nan
+    return count / (n_spikes - 1)

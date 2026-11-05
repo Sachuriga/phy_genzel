@@ -15,6 +15,7 @@ from phylib.io.tests.conftest import _make_dataset
 from phylib.utils.testing import captured_output
 
 from phy.apps.tests.test_base import BaseControllerTests, GlobalViewsTests, MinimalControllerTests
+from phy.cluster.views import CellTypeView
 
 from ..gui import TemplateController, TemplateFeatureView, template_describe
 
@@ -90,6 +91,21 @@ class TemplateControllerTests(GlobalViewsTests, BaseControllerTests):
 
     def test_template_split_init(self):
         self.supervisor.actions.split_init()
+
+    def test_cell_type_view(self):
+        """The cell type columns are in the cluster view, and the cell type view opens
+        with the cell_type color scheme."""
+        for name in ('trough_to_peak', 'acg_tau_rise', 'cell_type'):
+            assert name in self.supervisor.columns
+        info = self.supervisor.get_cluster_info(int(self.cluster_ids[0]))
+        assert np.isfinite(info['trough_to_peak'])
+        self.gui.create_and_add_view('CellTypeView')
+        self.qtbot.wait(250)
+        view = self.gui.list_views(CellTypeView)[0]
+        assert view.color_scheme == 'cell_type'
+        assert len(view.all_cluster_ids)
+        self.next()
+        assert not view.select_visual._hidden
 
     def test_spike_attribute_views(self):
         """Open all available spike attribute views."""

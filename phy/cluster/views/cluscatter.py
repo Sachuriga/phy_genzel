@@ -95,8 +95,8 @@ class ClusterScatterView(MarkerSizeMixin, BaseColorView, BaseGlobalView, ManualC
         # Size range computed initially so that it doesn't change during the course of the session.
         self._size_min = self._size_max = None
 
-        # Full list of clusters.
-        self.all_cluster_ids = cluster_ids
+        # Full list of clusters. all_cluster_ids is the plotted ones (see prepare_position).
+        self._listed_cluster_ids = self.all_cluster_ids = cluster_ids
 
         self.visual = ScatterVisual()
         self.canvas.add_visual(self.visual)
@@ -131,7 +131,7 @@ class ClusterScatterView(MarkerSizeMixin, BaseColorView, BaseGlobalView, ManualC
 
     def set_cluster_ids(self, all_cluster_ids):
         """Update the cluster data by specifying the list of all cluster ids."""
-        self.all_cluster_ids = all_cluster_ids
+        self._listed_cluster_ids = self.all_cluster_ids = all_cluster_ids
         if len(all_cluster_ids) == 0:
             return
         self.prepare_position()
@@ -154,22 +154,35 @@ class ClusterScatterView(MarkerSizeMixin, BaseColorView, BaseGlobalView, ManualC
 
     def prepare_position(self):
         """Compute the marker positions."""
-        self.cluster_data = self.get_clusters_data(self.all_cluster_ids)
+        cluster_ids = np.asarray(self._listed_cluster_ids)
+        self.cluster_data = self.get_clusters_data(cluster_ids)
 
         # Get the list of fields returned by cluster_info.
+        self.all_cluster_ids = cluster_ids
         self.set_fields()
 
-        # Create the x array.
-        x = np.array(
-            [self.cluster_data[cluster_id]['x_axis'] or 0.0 for cluster_id in self.all_cluster_ids]
+        # Create the x and y arrays.
+        x, y = (
+            np.array(
+                [self.cluster_data[cluster_id][dim] or 0.0 for cluster_id in cluster_ids],
+                dtype=np.float64,
+            )
+            for dim in ('x_axis', 'y_axis')
         )
+
+        # Leave out the clusters whose x or y is NaN (a metric that could not be
+        # computed, such as trough_to_peak without a waveform): they would make
+        # the data bounds NaN. Size, color, clicks and the lasso follow
+        # all_cluster_ids, so they skip them too.
+        keep = np.isfinite(x) & np.isfinite(y)
+        if keep.any():
+            self.all_cluster_ids = cluster_ids[keep]
+            x, y = x[keep], y[keep]
+        else:
+            x, y = np.nan_to_num(x), np.nan_to_num(y)
+
         if self.x_axis_log_scale:
             x = np.log(1.0 + x - x.min())
-
-        # Create the y array.
-        y = np.array(
-            [self.cluster_data[cluster_id]['y_axis'] or 0.0 for cluster_id in self.all_cluster_ids]
-        )
         if self.y_axis_log_scale:
             y = np.log(1.0 + y - y.min())
 

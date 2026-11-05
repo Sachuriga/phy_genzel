@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 from phylib import _add_log_file
 from phylib.io.array import SpikeSelector, _flatten
+from phylib.io.traces import extract_waveforms
 from phylib.stats import correlograms, firing_rate
 from phylib.utils import Bunch, connect, emit, unconnect
 from phylib.utils._misc import write_tsv
@@ -24,6 +25,7 @@ from phy.cluster._utils import RotatingProperty
 from phy.cluster.supervisor import Supervisor
 from phy.cluster.views import (
     AmplitudeView,
+    CellTypeView,
     ClusterScatterView,
     CorrelogramView,
     FeatureView,
@@ -49,7 +51,15 @@ from phy.utils.context import Context, _cache_methods
 from phy.utils.plugin import attach_plugins
 
 from ._utils import _close_trace_reader
-from .isi_metrics import isi_violations
+from .cell_type import (
+    CELL_TYPE_COLORS,
+    WAVEFORM_WINDOW_S,
+    acg_tau_rise,
+    cell_type_index,
+    classify_cell_type,
+    waveform_trough_to_peak,
+)
+from .isi_metrics import isi_violations, isi_violations_fraction
 
 logger = logging.getLogger(__name__)
 
@@ -759,6 +769,114 @@ class TraceMixin:
         self.view_creator['TraceImageView'] = self.create_trace_image_view
 
 
+class CellTypeMixin:
+    """Putative cell type of every cluster, with CellExplorer's standard
+    classification (see cell_type.py).
+
+    Adds the live cluster view columns `trough_to_peak` (ms), `acg_tau_rise`
+    (ms) and `cell_type`, a `cell_type` color scheme in every view that has
+    color schemes, and the CellTypeView. A merged or split cluster gets its
+    own values. They are cached in .phy/memcache when the GUI is closed.
+
+    The waveform is the mean of up to `n_spikes_cell_type` raw spike
+    waveforms, band-passed as in CellExplorer; the cluster's main template
+    when there is no raw data.
+
+    """
+
+    # CellExplorer averages 600 spikes. Fewer keep the startup short, since
+    # the cluster view computes every cluster's columns when it opens.
+    n_spikes_cell_type = 100
+
+    _memcached = (
+        'get_trough_to_peak',
+        'get_acg_tau_rise',
+    )
+
+    def _set_cluster_metrics(self):
+        super()._set_cluster_metrics()
+        # Looked up when called: _cache_methods() replaces these methods by
+        # their memcached versions after the metrics are set.
+        self.cluster_metrics['trough_to_peak'] = lambda c: self.get_trough_to_peak(c)
+        self.cluster_metrics['acg_tau_rise'] = lambda c: self.get_acg_tau_rise(c)
+        self.cluster_metrics['cell_type'] = lambda c: self.get_cell_type(c)
+
+    def _set_view_creator(self):
+        super()._set_view_creator()
+        self.view_creator['CellTypeView'] = self.create_cell_type_view
+
+    def _get_cell_type_waveform(self, cluster_id):
+        """(mean waveform (n_samples, n_channels), index of the spike sample) on
+        the cluster's best channels, or None. The index is None for a template."""
+        model = self.model
+        channel_ids = self.get_best_channels(cluster_id)
+        if model.spike_waveforms is not None:
+            spike_ids = self.selector(
+                self.n_spikes_cell_type,
+                [cluster_id],
+                subset_spikes=model.spike_waveforms.spike_ids,
+            )
+            data = model.get_waveforms(spike_ids, channel_ids)
+            index = model.n_samples_waveforms // 2
+        elif model.traces is not None:
+            # A 4 ms window as in CellExplorer, so that filtering has no edge
+            # effect within the +-0.8 ms used. Spikes too close to the start or
+            # the end of the recording are left out.
+            half = int(round(WAVEFORM_WINDOW_S * model.sample_rate / 2))
+            spike_ids = self.selector(self.n_spikes_cell_type, [cluster_id], subset_chunks=True)
+            samples = model.spike_samples[spike_ids]
+            samples = samples[(samples >= half) & (samples + half <= model.traces.shape[0])]
+            data = (
+                extract_waveforms(model.traces, samples, channel_ids, n_samples_waveforms=2 * half)
+                if len(samples)
+                else None
+            )
+            index = half
+        elif hasattr(self, 'get_template_for_cluster'):
+            template = model.get_template(self.get_template_for_cluster(cluster_id))
+            return (template.template, None) if template else None
+        else:
+            return None
+        if data is None or not len(data):
+            return None
+        return np.asarray(data, dtype=np.float64).mean(axis=0), index
+
+    def get_trough_to_peak(self, cluster_id):
+        """CellExplorer's trough-to-peak latency (ms) of the cluster's mean waveform."""
+        b = self._get_cell_type_waveform(cluster_id)
+        if b is None:
+            return np.nan
+        waveform, index = b
+        return waveform_trough_to_peak(waveform, self.model.sample_rate, spike_index=index)
+
+    def get_acg_tau_rise(self, cluster_id):
+        """CellExplorer's acg_tau_rise (ms) of the cluster's spike train."""
+        spike_ids = self.supervisor.clustering.spikes_per_cluster[cluster_id]
+        return acg_tau_rise(self.model.spike_samples[spike_ids], self.model.sample_rate)
+
+    def get_cell_type(self, cluster_id):
+        """Narrow Interneuron, Wide Interneuron, Pyramidal Cell, or '' without a waveform."""
+        return classify_cell_type(
+            self.get_trough_to_peak(cluster_id), self.get_acg_tau_rise(cluster_id)
+        )
+
+    def _add_default_color_schemes(self, view):
+        super()._add_default_color_schemes(view)
+        view.add_color_scheme(
+            name='cell_type',
+            fun=lambda cluster_id: cell_type_index(self.get_cell_type(cluster_id)),
+            cluster_ids=self.supervisor.clustering.cluster_ids,
+            colormap=CELL_TYPE_COLORS,
+            categorical=True,
+        )
+        if isinstance(view, CellTypeView):
+            view.color_schemes.set('cell_type')
+
+    def create_cell_type_view(self):
+        """Create the cell type view: trough-to-peak against firing rate."""
+        return self.create_cluster_scatter_view(view_cls=CellTypeView)
+
+
 # ------------------------------------------------------------------------------
 # Base Controller
 # ------------------------------------------------------------------------------
@@ -873,6 +991,10 @@ class BaseController:
 
     # Default value of the 'show_mapped_channels' param if it is not set in params.py.
     default_show_mapped_channels = True
+
+    # Cluster view columns shown right after 'id', in this order. isolation_distance
+    # comes from step r's cluster_isolation_distance.tsv and is not live.
+    FIRST_COLUMNS = ('isi_violations_ratio', 'isi_violations_fraction', 'isolation_distance')
 
     # Number of spikes to show in the views.
     n_spikes_amplitudes = 10000
@@ -1082,9 +1204,11 @@ class BaseController:
         # live versions of the columns HM_Tracker step r writes, under the same
         # names: they replace the .tsv values (see _set_supervisor), so a merged
         # or split cluster shows its own value, not its parent's.
-        # The table shows the columns in this order, right after 'id', so the
-        # ISI violations ratio comes first.
+        # isi_violations_fraction is live too, but step r does not write it.
+        # The table shows the columns in this order, right after 'id', except
+        # for the ones pinned first (see FIRST_COLUMNS).
         self.cluster_metrics['isi_violations_ratio'] = self.get_isi_violations_ratio
+        self.cluster_metrics['isi_violations_fraction'] = self.get_isi_violations_fraction
         self.cluster_metrics['ch'] = self.get_best_channel_label
         if getattr(self.model, 'channel_shanks', None) is not None:
             self.cluster_metrics['sh'] = self.get_channel_shank
@@ -1137,6 +1261,13 @@ class BaseController:
             values = cluster_labels.get(name, {})
             d = {cluster_id: {name: value} for cluster_id, value in values.items()}
             supervisor.cluster_meta.from_dict(d)
+
+        # Pin FIRST_COLUMNS right after 'id' (those that exist: isolation_distance
+        # is only there with step r's cluster_isolation_distance.tsv). The other
+        # columns keep their order.
+        first = [name for name in self.FIRST_COLUMNS if name in supervisor.columns]
+        supervisor.columns = ['id'] + first + [
+            name for name in supervisor.columns if name != 'id' and name not in first]
 
         # Connect the `save_clustering` event raised by the supervisor when saving
         # to the model's saving functions.
@@ -1322,6 +1453,11 @@ class BaseController:
     def get_isi_violations_count(self, cluster_id):
         """Number of ISIs < 1.5 ms, duplicated spikes dropped."""
         return self._get_isi_violations(cluster_id)[1]
+
+    def get_isi_violations_fraction(self, cluster_id):
+        """Fraction of ISIs < 1.5 ms: isi_violations_count / (num_spikes - 1)."""
+        _, count, n_spikes = self._get_isi_violations(cluster_id)
+        return isi_violations_fraction(count, n_spikes)
 
     def get_num_spikes_no_duplicates(self, cluster_id):
         """Number of spikes with duplicated spikes dropped (step r's num_spikes)."""
@@ -1583,9 +1719,9 @@ class BaseController:
     # Cluster scatter view
     # -------------------------------------------------------------------------
 
-    def create_cluster_scatter_view(self):
-        """Create a cluster scatter view."""
-        view = ClusterScatterView(
+    def create_cluster_scatter_view(self, view_cls=ClusterScatterView):
+        """Create a cluster scatter view (or a view deriving from it)."""
+        view = view_cls(
             cluster_ids=self.supervisor.clustering.cluster_ids,
             cluster_info=self.supervisor.get_cluster_info,
             # bindings={'x_axis': 'amp', 'y_axis': 'depth', 'size': 'fr'},

@@ -7,6 +7,7 @@
 
 from .base import ManualClusteringView  # noqa
 from .cluscatter import ClusterScatterView  # noqa
+from .celltype import CellTypeView  # noqa
 from .amplitude import AmplitudeView  # noqa
 from .correlogram import CorrelogramView  # noqa
 from .feature import FeatureView  # noqa

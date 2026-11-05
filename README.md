@@ -30,12 +30,44 @@ Its `feature/bundled-plugin` branch adds the following to the Template GUI:
 * **Live ISI-violation columns.** `num_spikes`, `isi_violations_ratio` and
   `isi_violations_count` are computed from each cluster's current spikes, with
   the same formula as HM_Tracker step r (duplicated spikes ≤ 0.3 ms apart are
-  dropped first). `isi_violations_ratio` is the first column after `id`.
+  dropped first). A fourth live column, `isi_violations_fraction`, is
+  `isi_violations_count / (num_spikes - 1)`: the fraction of ISIs < 1.5 ms. It
+  does not depend on the firing rate, so a sparse CA1 pyramidal cell with a
+  few violations is not pushed far over a threshold the way it is by the
+  ratio. Step r does not write it. The first columns after `id` are
+  `isi_violations_ratio`, `isi_violations_fraction` and `isolation_distance`
+  (the last one only when `cluster_isolation_distance.tsv` exists).
   A merged or split cluster shows its own value right away;
   `cluster_<metric>.tsv` columns with these names are ignored. The ISI view
   prints the ratio and the violation count. Other step-r columns (`snr`,
   `isolation_distance`, template metrics, `auto_group`, `redundant_with`) need
   the raw recording, so they still update only when step r is re-run.
+* **Putative cell types (CellExplorer).** Three live columns follow
+  CellExplorer's [standard classification](https://cellexplorer.org/pipeline/cell-type-classification/):
+  `trough_to_peak` (ms), `acg_tau_rise` (ms) and `cell_type`. A cluster is a
+  `Narrow Interneuron` if its trough-to-peak is ≤ 0.425 ms, a
+  `Wide Interneuron` if its trough-to-peak is > 0.425 ms and its
+  `acg_tau_rise` is > 6 ms, and a `Pyramidal Cell` otherwise. `cell_type` is
+  empty when there is no waveform. The firing rate is not a criterion.
+  The waveform metric is computed as in CellExplorer: up to 100 raw spikes
+  (CellExplorer uses 600) in 4 ms windows, band-passed 500–8000 Hz, are
+  averaged. The trough is searched within ±0.25 ms of the spike time, on the
+  channel with the largest peak-to-peak amplitude. The latency to the
+  following peak is measured within ±0.8 ms after spline interpolation to at
+  least 100 kHz (120 kHz for a 30 kHz recording). Without the raw recording,
+  the cluster's main template is used.
+  `acg_tau_rise` comes from CellExplorer's triple-exponential fit of the
+  0.5–50 ms autocorrelogram (0.5 ms bins, in spikes/s). The cluster view
+  computes these columns for every cluster when it opens. On the first
+  launch the fit takes about 30 ms per cluster, plus the reading of the raw
+  waveforms. The values are then cached in `.phy/memcache` (`--clear-cache`
+  recomputes them).
+  **View → Add CellTypeView** plots `trough_to_peak` against the firing rate
+  `fr`, with the 0.425 ms boundary dashed and the cell types as colours and a
+  legend. Change its y axis to `acg_tau_rise` (snippet `:cty acg_tau_rise`)
+  to see CellExplorer's classification plane, with the 6 ms boundary.
+  Selected clusters are ringed in their selection colour. Every view with
+  colour schemes also gets a `cell_type` scheme.
 
 ### Installing this fork
 
