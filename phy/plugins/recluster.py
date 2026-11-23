@@ -126,6 +126,41 @@ class ReclusterPlugin(IPlugin):
             channel_ids = [controller.get_best_channels(c) for c in cluster_ids]
             return np.unique(np.concatenate(channel_ids))
 
+        # The last recluster: the clusters it was run on and made (and whatever they are
+        # merged or split into afterwards), and the neighbors already visited with `r`.
+        last = {'anchors': set(), 'visited': set()}
+
+        def _next_neighbor():
+            """Return the closest cluster to the last reclustered one that has not been
+            visited yet: the most similar one according to the similarity function of the
+            similarity view, then the nearest one on the probe."""
+            supervisor = controller.supervisor
+            existing = [int(c) for c in supervisor.clustering.cluster_ids]
+            anchors = last['anchors'] & set(existing)
+            candidates = [
+                c for c in existing if c not in last['anchors'] and c not in last['visited']
+            ]
+            if not anchors or not candidates:
+                return None
+
+            similarity = {}
+            for anchor in anchors:
+                for cluster_id, sim in supervisor.similarity(anchor) or ():
+                    cluster_id = int(cluster_id)
+                    similarity[cluster_id] = max(sim, similarity.get(cluster_id, sim))
+
+            def _position(cluster_id):
+                return controller.model.channel_positions[controller.get_best_channel(cluster_id)]
+
+            anchor_pos = np.array([_position(c) for c in anchors])
+
+            def _distance(cluster_id):
+                return float(np.linalg.norm(anchor_pos - _position(cluster_id), axis=1).min())
+
+            # Template similarity is zero for most pairs of clusters, and only kept for
+            # the 100 most similar ones: the distance orders the rest.
+            return min(candidates, key=lambda c: (-similarity.get(c, 0), _distance(c), c))
+
         def _recluster(n_clusters=None, dip_threshold=None):
             cluster_ids = controller.supervisor.selected
             if not cluster_ids:
@@ -160,10 +195,23 @@ class ReclusterPlugin(IPlugin):
                     'threshold, or impose the number of subclusters, to split it anyway.'
                 )
                 return
+            before = set(controller.supervisor.clustering.cluster_ids)
             controller.supervisor.actions.split(spike_ids, labels)
+            added = set(controller.supervisor.clustering.cluster_ids) - before
+            if added:
+                last['anchors'] = {int(c) for c in added | set(cluster_ids)}
+                last['visited'] = set()
 
         @connect
         def on_gui_ready(sender, gui):
+            # The supervisor does not exist yet when the plugin is attached.
+            @connect(sender=controller.supervisor)
+            def on_cluster(sender, up):
+                # Follow the reclustered clusters through later merges and splits. Ids are
+                # only ever added: an undo brings the old ones back.
+                if last['anchors'] & set(up.deleted or ()):
+                    last['anchors'].update(int(c) for c in up.added)
+
             @controller.supervisor.actions.add(shortcut='alt+k', set_busy=True)
             def recluster():
                 """Recluster the selected clusters with ISO-SPLIT, which picks the number
@@ -193,3 +241,17 @@ class ReclusterPlugin(IPlugin):
                 """Recluster with ISO-SPLIT at a given dip threshold. Lower it below the
                 default of 2 to make it split more readily."""
                 _recluster(dip_threshold=float(dip_threshold))
+
+            @controller.supervisor.select_actions.add(shortcut='r')
+            def next_reclustered_neighbor():
+                """Select the next closest cluster to the one that was last reclustered.
+                Press again to move on to the following one."""
+                if not last['anchors']:
+                    logger.warning('No cluster was reclustered yet.')
+                    return
+                cluster_id = _next_neighbor()
+                if cluster_id is None:
+                    logger.info('No more clusters close to the last reclustered one.')
+                    return
+                last['visited'].add(cluster_id)
+                controller.supervisor.select([cluster_id])

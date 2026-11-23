@@ -297,3 +297,65 @@ def _make_plugin_test_case(plugin_name):
 # Dynamically define test classes for each builtin plugin.
 for plugin_name in plugin_names():
     globals()[f'TemplateController{plugin_name}Tests'] = _make_plugin_test_case(plugin_name)
+
+
+class TemplateControllerReclusterTests(MinimalControllerTests, unittest.TestCase):
+    """The bundled recluster plugin, which is not in the plugins directory."""
+
+    @classmethod
+    def get_controller(cls, tempdir):
+        dataset = _make_dataset(tempdir, param='dense', has_spike_attributes=False)
+        return _template_controller(tempdir, dataset.parent, plugins=['ReclusterPlugin'])
+
+    def next_neighbor(self):
+        self.supervisor.select_actions.next_reclustered_neighbor()
+        self.supervisor.block()
+
+    def test_next_reclustered_neighbor(self):
+        if not hasattr(self.supervisor.actions, 'recluster_n'):  # pragma: no cover
+            self.skipTest('scikit-learn is not installed.')
+        s = self.supervisor
+
+        # Nothing was reclustered yet: the selection is left alone.
+        self.next_best()
+        (cl,) = self.selected
+        self.next_neighbor()
+        self.assertEqual(self.selected, [cl])
+
+        # The other clusters, the nearest to the cluster on the probe first.
+        def distance(c):
+            pos = self.model.channel_positions
+            best = self.controller.get_best_channel
+            return float(np.linalg.norm(pos[best(c)] - pos[best(cl)]))
+
+        others = [c for c in self.cluster_ids if c != cl]
+        # NOTE: the similarity is zero everywhere in the mock dataset.
+        self.assertFalse(any(sim for c, sim in s.similarity(cl) if c != cl))
+
+        before = set(self.cluster_ids)
+        s.actions.recluster_n(2)
+        s.block()
+        new = sorted(set(self.cluster_ids) - before)
+        self.assertEqual(len(new), 2)
+        self.assertEqual(self.selected, new)
+
+        # Each press moves on to the following neighbor, never to the new clusters.
+        visited = []
+        for _ in range(3):
+            self.next_neighbor()
+            self.assertEqual(len(self.selected), 1)
+            visited.append(self.selected[0])
+        self.assertEqual(len(set(visited)), 3)
+        self.assertFalse(set(visited) & set(new))
+        distances = [distance(c) for c in visited]
+        self.assertEqual(distances, sorted(distances))
+        self.assertEqual(distances[0], min(distance(c) for c in others))
+
+        # Merging the new clusters back keeps the place in the list of neighbors.
+        s.select(new)
+        s.block()
+        self.merge()
+        merged = self.selected
+        self.next_neighbor()
+        self.assertEqual(len(self.selected), 1)
+        self.assertNotIn(self.selected[0], visited + new + merged)

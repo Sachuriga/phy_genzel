@@ -478,6 +478,36 @@ class MockControllerFTests(MinimalControllerTests, unittest.TestCase):
         orig = self.controller._get_original_ids_text(self.selected[:1])
         assert orig.startswith('orig ')
         assert self.controller._get_original_ids_text(self.selected[:2]) == orig
+        assert self.controller._cluster_parents[n + 1] != [n + 1]
+
+    def test_feature_view_split_twice(self):
+        """Splitting a cluster made by a split shows the cluster it was made from."""
+        self.next()
+        n = max(self.cluster_ids)
+        self.lasso(self.feature_view, 0.1)
+        self.split()
+        # NOTE: the controller is shared by the tests of the class, so n + 1 may come from
+        # clusters made by an earlier test: its text may start with `from` or `orig`.
+        first = self.controller._get_original_ids_text([n + 1])
+        assert first
+
+        # Split n + 1 again, the way a recluster does.
+        spike_ids = self.supervisor.clustering.spikes_per_cluster[n + 1]
+        labels = np.arange(len(spike_ids)) % 2
+        before = set(self.supervisor.clustering.cluster_ids)
+        self.supervisor.actions.split(spike_ids, labels)
+        new = sorted(set(self.supervisor.clustering.cluster_ids) - before)
+        assert len(new) == 2
+        for c in new:
+            assert self.controller._get_original_ids_text([c]).startswith(f'from {n + 1}, orig ')
+            assert self.controller._cluster_parents[c] == [n + 1]
+
+        # Undo: the split from n + 1 goes away, n + 1 keeps its own origin.
+        self.supervisor.actions.undo()
+        assert self.controller._get_original_ids_text([n + 1]) == first
+
+        # The parents are saved to .phy, so they survive reopening the dataset.
+        assert self.controller.context.load('cluster_parents')[new[0]] == [n + 1]
 
     def test_feature_view_toggle_spike_reorder(self):
         self.gui.view_actions.toggle_spike_reorder(True)

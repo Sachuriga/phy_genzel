@@ -417,37 +417,68 @@ class FeatureMixin:
             channel_ids = self.get_best_channels(cluster_id)
         return self._get_spike_features(spike_ids, channel_ids)
 
+    def _set_supervisor(self):
+        super()._set_supervisor()
+        # {cluster id: the clusters it was directly made from}. Kept in .phy so it survives
+        # reopening the dataset: cluster ids are never reused, see `new_cluster_id`.
+        self._cluster_parents = {
+            int(child): [int(p) for p in parents]
+            for child, parents in self.context.load('cluster_parents').items()
+        }
+        connect(self._on_cluster_parents, event='cluster', sender=self.supervisor)
+
+    def _on_cluster_parents(self, sender, up):
+        """Record the clusters each new cluster was made from, after a split, merge, or
+        recluster. Not on undo: the clusters it brings back keep their own parents."""
+        if up.history == 'undo' or not up.added:
+            return
+        added = set(up.added)
+        new = {}
+        for parent, child in up.descendants:
+            if child in added and parent != child:
+                new.setdefault(int(child), set()).add(int(parent))
+        if not new:
+            return
+        self._cluster_parents.update({child: sorted(p) for child, p in new.items()})
+        self.context.save('cluster_parents', self._cluster_parents)
+
     def _get_original_ids_text(self, cluster_ids):
         """Describe where the selected clusters come from, one line per cluster.
 
         The original ids are the Kilosort templates of the clusters' spikes when the model has
         `spike_templates`, so they survive saving and reopening; otherwise they are the clusters
         the spikes were in when the data was loaded. A cluster made by a recluster, split, or
-        merge shows the cluster(s) it was made from, e.g. `61: orig 12`; clusters that still
-        match their original id are left out. If all selected clusters have the same origin,
-        a single `orig 12` line is returned.
+        merge also shows the cluster(s) it was directly made from, e.g. `300: from 290, orig 25`
+        after reclustering 290 (itself split from 25); `from` is left out when it is the same as
+        `orig`, e.g. `61: orig 12`. Clusters that still match their original id are left out.
+        If all selected clusters have the same origin, a single line without the cluster id is
+        returned, e.g. `from 290, orig 25`. Only ASCII characters: the text visual has no others.
         """
         clustering = self.supervisor.clustering
         base = getattr(self.model, 'spike_templates', None)
         if base is None or len(base) != clustering.n_spikes:
             base = clustering.spike_clusters_base
+        parents = getattr(self, '_cluster_parents', {})
         lines = []
         for cluster_id in cluster_ids or ():
             spike_ids = clustering.spikes_per_cluster.get(cluster_id, [])
             if len(spike_ids) == 0:
                 continue
             ids, counts = np.unique(base[spike_ids], return_counts=True)
-            if list(ids) == [cluster_id]:
+            from_ = '+'.join(map(str, parents.get(cluster_id, ())))
+            if not from_ and list(ids) == [cluster_id]:
                 continue
             # Largest contributor first.
             ids = ids[np.argsort(-counts, kind='stable')]
-            lines.append((cluster_id, '+'.join(map(str, ids))))
+            orig = '+'.join(map(str, ids))
+            text = f'from {from_}, orig {orig}' if from_ and from_ != orig else f'orig {orig}'
+            lines.append((cluster_id, text))
         if not lines:
             return ''
         # All selected clusters come from the same place: no need to repeat their ids.
-        if len(lines) == len(cluster_ids) and len({orig for _, orig in lines}) == 1:
-            return f'orig {lines[0][1]}'
-        return '\n'.join(f'{cluster_id}: orig {orig}' for cluster_id, orig in lines)
+        if len(lines) == len(cluster_ids) and len({text for _, text in lines}) == 1:
+            return lines[0][1]
+        return '\n'.join(f'{cluster_id}: {text}' for cluster_id, text in lines)
 
     def create_feature_view(self):
         if self.model.features is None and getattr(self.model, 'spike_waveforms', None) is None:

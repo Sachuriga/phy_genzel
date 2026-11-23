@@ -129,11 +129,17 @@ Select one or more clusters, then:
 | `alt+k`       | `:recluster`         | ISO-SPLIT, which chooses the number of subclusters itself                 |
 | `shift+alt+k` | `:recluster_n 3`     | Gaussian mixture into a given number of subclusters                       |
 | `ctrl+alt+k`  | `:recluster_dip 1.5` | ISO-SPLIT at a given dip threshold (default 2; lower splits more readily) |
+| `r`           | `:next_reclustered_neighbor` | Select the next unit close to the one that was last reclustered  |
 
 The result is applied as an ordinary split, so `ctrl+z` undoes it. If ISO-SPLIT
 finds a single cluster, nothing changes. To split it anyway, lower the dip
 threshold or set the number of subclusters. On macOS, `ctrl` is the Cmd key and
 `alt` is the Option key.
+
+After a recluster, `r` leaves the new subclusters and selects the closest other
+unit; press it again for the following one. Units are ordered by the similarity
+shown in the similarity view, then by the distance between their best channels
+on the probe. Subclusters you merge or split further are still skipped.
 
 If scikit-learn is not installed, the recluster actions are left out without an
 error. If the shortcuts do nothing, check the install with
