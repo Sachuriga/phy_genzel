@@ -307,55 +307,63 @@ class TemplateControllerReclusterTests(MinimalControllerTests, unittest.TestCase
         dataset = _make_dataset(tempdir, param='dense', has_spike_attributes=False)
         return _template_controller(tempdir, dataset.parent, plugins=['ReclusterPlugin'])
 
-    def next_neighbor(self):
-        self.supervisor.select_actions.next_reclustered_neighbor()
+    def next_after_split(self):
+        self.supervisor.select_actions.next_after_split()
         self.supervisor.block()
 
-    def test_next_reclustered_neighbor(self):
+    def test_next_after_split(self):
         if not hasattr(self.supervisor.actions, 'recluster_n'):  # pragma: no cover
             self.skipTest('scikit-learn is not installed.')
         s = self.supervisor
+        original = sorted(self.cluster_ids)
 
-        # Nothing was reclustered yet: the selection is left alone.
-        self.next_best()
-        (cl,) = self.selected
-        self.next_neighbor()
-        self.assertEqual(self.selected, [cl])
+        # The selected cluster was not reclustered or split: the selection is left alone.
+        s.select([original[3]])
+        s.block()
+        self.next_after_split()
+        self.assertEqual(self.selected, [original[3]])
 
-        # The other clusters, the nearest to the cluster on the probe first.
-        def distance(c):
-            pos = self.model.channel_positions
-            best = self.controller.get_best_channel
-            return float(np.linalg.norm(pos[best(c)] - pos[best(cl)]))
-
-        others = [c for c in self.cluster_ids if c != cl]
-        # NOTE: the similarity is zero everywhere in the mock dataset.
-        self.assertFalse(any(sim for c, sim in s.similarity(cl) if c != cl))
-
-        before = set(self.cluster_ids)
+        # Recluster: `r` goes to the cluster that follows the reclustered one by id.
+        cl, following = original[3], original[4]
         s.actions.recluster_n(2)
         s.block()
-        new = sorted(set(self.cluster_ids) - before)
+        new = sorted(set(self.cluster_ids) - set(original))
         self.assertEqual(len(new), 2)
         self.assertEqual(self.selected, new)
+        self.next_after_split()
+        self.assertEqual(self.selected, [following])
 
-        # Each press moves on to the following neighbor, never to the new clusters.
-        visited = []
-        for _ in range(3):
-            self.next_neighbor()
-            self.assertEqual(len(self.selected), 1)
-            visited.append(self.selected[0])
-        self.assertEqual(len(set(visited)), 3)
-        self.assertFalse(set(visited) & set(new))
-        distances = [distance(c) for c in visited]
-        self.assertEqual(distances, sorted(distances))
-        self.assertEqual(distances[0], min(distance(c) for c in others))
+        # Not from there: that cluster was not reclustered.
+        self.next_after_split()
+        self.assertEqual(self.selected, [following])
 
-        # Merging the new clusters back keeps the place in the list of neighbors.
+        # Still from one of the new clusters, or from what they are merged into.
+        s.select(new[:1])
+        s.block()
+        self.next_after_split()
+        self.assertEqual(self.selected, [following])
         s.select(new)
         s.block()
         self.merge()
-        merged = self.selected
-        self.next_neighbor()
-        self.assertEqual(len(self.selected), 1)
-        self.assertNotIn(self.selected[0], visited + new + merged)
+        self.assertNotIn(self.selected[0], original + new)
+        self.next_after_split()
+        self.assertEqual(self.selected, [following])
+
+        # The same after a split, here of the last original cluster but one. The new
+        # clusters have higher ids, so the last original cluster is the one that follows.
+        cl = original[-2]
+        spike_ids = s.clustering.spikes_per_cluster[cl]
+        before = set(self.cluster_ids)
+        s.actions.split(spike_ids[: len(spike_ids) // 2])
+        s.block()
+        self.assertEqual(len(set(self.cluster_ids) - before), 2)
+        self.assertNotIn(cl, self.cluster_ids)
+        self.next_after_split()
+        self.assertEqual(self.selected, [original[-1]])
+
+        # Undo the split: the cluster is back, and it is not a split cluster.
+        self.undo()
+        s.select([cl])
+        s.block()
+        self.next_after_split()
+        self.assertEqual(self.selected, [cl])
